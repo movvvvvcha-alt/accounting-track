@@ -1,0 +1,277 @@
+from datetime import date, datetime
+from pathlib import Path
+
+from openpyxl import Workbook, load_workbook
+
+
+# =========================
+# 1. 在这里修改预算和科目
+# =========================
+
+# 月度预算：每个月重新统计
+MONTHLY_BUDGETS = {
+    "餐饮": 500,
+    "购物": 1000,
+    "车子": 200,
+    "家用": 300,
+    "通讯": 100,
+    "其它": 400,
+}
+
+# 年度预算：每年重新统计
+YEARLY_BUDGETS = {
+    "旅游": 10000,
+    "人情": 2000,
+    "保险": 7500,
+    "电子产品": 5000,
+    "预留": 5000,
+}
+
+# 账本默认放在电脑桌面
+LEDGER_FILE = Path.home() / "Desktop" / "记账本.xlsx"
+
+
+def get_subject_type(subject):
+    """判断输入的科目属于月度预算还是年度预算。"""
+    if subject in MONTHLY_BUDGETS:
+        return "月度"
+    if subject in YEARLY_BUDGETS:
+        return "年度"
+    return None
+
+
+def create_workbook():
+    """第一次运行时，新建一个 Excel 账本。"""
+    workbook = Workbook()
+
+    detail_sheet = workbook.active
+    detail_sheet.title = "明细"
+    detail_sheet.append(["日期", "年份", "月份", "类型", "科目", "金额", "备注"])
+
+    budget_sheet = workbook.create_sheet("预算")
+    budget_sheet.append(["类型", "科目", "预算金额"])
+
+    for subject, budget in MONTHLY_BUDGETS.items():
+        budget_sheet.append(["月度", subject, budget])
+
+    for subject, budget in YEARLY_BUDGETS.items():
+        budget_sheet.append(["年度", subject, budget])
+
+    workbook.save(LEDGER_FILE)
+
+
+def load_or_create_workbook():
+    """打开已有账本；如果桌面还没有账本，就自动创建。"""
+    if not LEDGER_FILE.exists():
+        create_workbook()
+
+    workbook = load_workbook(LEDGER_FILE)
+    update_detail_sheet_header(workbook)
+    return workbook
+
+
+def update_detail_sheet_header(workbook):
+    """让旧版账本也能使用新版的日期和备注列。"""
+    detail_sheet = workbook["明细"]
+    headers = [cell.value for cell in detail_sheet[1]]
+    changed = False
+
+    if headers and headers[0] == "时间":
+        detail_sheet.cell(row=1, column=1).value = "日期"
+        changed = True
+
+    if len(headers) < 7:
+        detail_sheet.cell(row=1, column=7).value = "备注"
+        changed = True
+
+    if changed:
+        workbook.save(LEDGER_FILE)
+
+
+def add_record(record_date, subject, amount, note):
+    """把一笔开销写入 Excel 明细表。"""
+    subject_type = get_subject_type(subject)
+
+    workbook = load_or_create_workbook()
+    detail_sheet = workbook["明细"]
+
+    detail_sheet.append(
+        [
+            record_date.strftime("%Y-%m-%d"),
+            record_date.year,
+            record_date.month,
+            subject_type,
+            subject,
+            amount,
+            note,
+        ]
+    )
+
+    workbook.save(LEDGER_FILE)
+
+
+def parse_record_date(value, fallback_year, fallback_month):
+    """读取 Excel 里的日期；如果是旧数据，就用年份和月份兜底。"""
+    if isinstance(value, datetime):
+        return value.date()
+
+    if isinstance(value, date):
+        return value
+
+    if isinstance(value, str):
+        text = value.strip()
+
+        for date_format in ("%Y-%m-%d", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S"):
+            try:
+                return datetime.strptime(text, date_format).date()
+            except ValueError:
+                pass
+
+    if fallback_year and fallback_month:
+        return date(int(fallback_year), int(fallback_month), 1)
+
+    return None
+
+
+def calculate_totals():
+    """统计当前月份和当前年份各科目已经花了多少钱。"""
+    now = datetime.now()
+    workbook = load_or_create_workbook()
+    detail_sheet = workbook["明细"]
+
+    totals = {}
+
+    for row in detail_sheet.iter_rows(min_row=2, values_only=True):
+        record_date = parse_record_date(row[0], row[1], row[2])
+        subject_type = row[3]
+        subject = row[4]
+        amount = row[5] or 0
+
+        if not record_date:
+            continue
+
+        if (
+            subject_type == "月度"
+            and record_date.year == now.year
+            and record_date.month == now.month
+        ):
+            totals[subject] = totals.get(subject, 0) + amount
+
+        if subject_type == "年度" and record_date.year == now.year:
+            totals[subject] = totals.get(subject, 0) + amount
+
+    return totals
+
+
+def format_money(number):
+    """金额显示：整数不显示小数，小数最多显示两位。"""
+    if number == int(number):
+        return str(int(number))
+    return f"{number:.2f}".rstrip("0").rstrip(".")
+
+
+def make_progress_bar(spent, budget):
+    """生成类似 [████░░░░░░] 的进度条。"""
+    bar_length = 10
+    percent = spent / budget if budget else 0
+    filled_length = round(min(percent, 1) * bar_length)
+    empty_length = bar_length - filled_length
+    return "█" * filled_length + "░" * empty_length
+
+
+def print_progress():
+    """打印所有科目的预算使用进度。"""
+    totals = calculate_totals()
+    monthly_total_budget = sum(MONTHLY_BUDGETS.values())
+    monthly_total_spent = sum(totals.get(subject, 0) for subject in MONTHLY_BUDGETS)
+
+    print("\n本月预算进度")
+    for subject, budget in MONTHLY_BUDGETS.items():
+        spent = totals.get(subject, 0)
+        percent = spent / budget * 100 if budget else 0
+        bar = make_progress_bar(spent, budget)
+        print(f"{subject} [{bar}] {format_money(spent)}/{budget} ({percent:.0f}%)")
+
+    total_percent = monthly_total_spent / monthly_total_budget * 100
+    total_bar = make_progress_bar(monthly_total_spent, monthly_total_budget)
+    print(
+        f"合计 [{total_bar}] "
+        f"{format_money(monthly_total_spent)}/{monthly_total_budget} "
+        f"({total_percent:.0f}%)"
+    )
+
+    print("\n本年预算进度")
+    for subject, budget in YEARLY_BUDGETS.items():
+        spent = totals.get(subject, 0)
+        percent = spent / budget * 100 if budget else 0
+        bar = make_progress_bar(spent, budget)
+        print(f"{subject} [{bar}] {format_money(spent)}/{budget} ({percent:.0f}%)")
+
+    print()
+
+
+def parse_input(text):
+    """解析用户输入，例如：餐饮 25 午饭，或 2026-06-09 餐饮 25 午饭。"""
+    parts = text.strip().split()
+
+    if len(parts) < 2:
+        raise ValueError("请输入：科目 金额 备注，例如：餐饮 25 午饭")
+
+    record_date = datetime.now().date()
+
+    if len(parts) >= 3:
+        try:
+            record_date = datetime.strptime(parts[0], "%Y-%m-%d").date()
+            parts = parts[1:]
+        except ValueError:
+            pass
+
+    subject = parts[0]
+    amount_text = parts[1]
+    note = " ".join(parts[2:])
+
+    if get_subject_type(subject) is None:
+        all_subjects = list(MONTHLY_BUDGETS) + list(YEARLY_BUDGETS)
+        raise ValueError("科目不存在，可用科目：" + "、".join(all_subjects))
+
+    try:
+        amount = float(amount_text)
+    except ValueError as error:
+        raise ValueError("金额必须是数字，例如：25 或 25.5") from error
+
+    if amount <= 0:
+        raise ValueError("金额必须大于 0")
+
+    return record_date, subject, amount, note
+
+
+def main():
+    """程序入口：循环等待输入，记一笔就显示一次进度。"""
+    print("记账工具已启动")
+    print(f"账本位置：{LEDGER_FILE}")
+    print("输入格式：科目 金额 备注，例如：餐饮 25 午饭")
+    print("备注可以不写，例如：餐饮 25")
+    print("如果要改日期，把日期放在最前面，例如：2026-06-09 餐饮 25 午饭")
+    print("输入 q 或 quit 退出\n")
+
+    load_or_create_workbook()
+    print_progress()
+
+    while True:
+        text = input("请输入：").strip()
+
+        if text.lower() in {"q", "quit", "exit"}:
+            print("已退出，记得常来记账。")
+            break
+
+        try:
+            record_date, subject, amount, note = parse_input(text)
+            add_record(record_date, subject, amount, note)
+            print("已记录。")
+            print_progress()
+        except ValueError as error:
+            print(f"输入有误：{error}\n")
+
+
+if __name__ == "__main__":
+    main()
